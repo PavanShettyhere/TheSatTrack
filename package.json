@@ -1,0 +1,20 @@
+{
+  "name": "orbital-satellite-tracker",
+  "version": "1.0.0",
+  "description": "Live satellite tracker with 3D globe, real TLE data, SGP4/SDP4 propagation",
+  "main": "proxy-server.js",
+  "scripts": {
+    "start": "node proxy-server.js",
+    "dev": "npx serve . -p 8080",
+    "proxy": "node proxy-server.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.18.2"
+  },
+  "devDependencies": {
+    "serve": "^14.2.1"
+  },
+  "keywords": ["satellite", "tracker", "tle", "orbital", "three.js", "sgp4"],
+  "license": "MIT"
+}

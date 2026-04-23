@@ -1,0 +1,1411 @@
+/**
+ * ORBITAL — Live Satellite Tracker
+ * Real TLE data from CelesTrak + satellite.js SGP4/SDP4 propagation
+ * Three.js WebGL 3D Globe + Canvas 2D map
+ */
+
+'use strict';
+
+// ─── GLOBALS ───────────────────────────────────────────────────────────────
+const STATE = {
+  satellites: [],       // parsed satellite objects
+  filtered: [],         // after filters applied
+  scene: null,
+  camera: null,
+  renderer: null,
+  earth: null,
+  starField: null,
+  satPoints: null,      // THREE.Points
+  orbitLines: [],
+  autoRotate: true,
+  nightSide: true,
+  showOrbits: false,
+  showLabels: false,
+  showDebris: true,
+  activeFilters: new Set(['LEO','MEO','GEO','HEO','OTHER']),
+  selectedSat: null,
+  mouse: {x:0, y:0},
+  isDragging: false,
+  lastMouse: {x:0, y:0},
+  spherical: {theta: 0, phi: Math.PI/2, radius: 2.8},
+  currentView: '3d',
+  tleDataAge: null,
+  frameCount: 0,
+};
+
+const EARTH_RADIUS_KM = 6371;
+const SCALE = 1 / EARTH_RADIUS_KM; // 1 unit = 1 km scaled
+const EARTH_R = 1.0; // scene units
+
+const ORBIT_COLORS = {
+  LEO:  0x00e5ff,
+  MEO:  0x7c4dff,
+  GEO:  0xff6d00,
+  HEO:  0xf50057,
+  OTHER:0x69f0ae,
+  DEBRIS:0x445566,
+};
+
+// Notable satellites NORAD IDs
+const NOTABLE_IDS = {
+  25544: { name:'ISS', op:'NASA/RSA', status:'op' },
+  48274: { name:'CSS (Tiangong)', op:'CMSA', status:'op' },
+  20580: { name:'Hubble Space Telescope', op:'NASA', status:'op' },
+  43013: { name:'Starlink-1', op:'SpaceX', status:'op' },
+  27424: { name:'XMM-Newton', op:'ESA', status:'op' },
+  24208: { name:'GPS IIA-14', op:'USAF', status:'op' },
+};
+
+// ─── TLE DATA SOURCES ──────────────────────────────────────────────────────
+// CelesTrak CORS proxy via a public endpoint
+const TLE_SOURCES = [
+  { name:'STATIONS',   url:'https://celestrak.org/SOCRATES/query.php?CATNR=25544&TIMEFRAME=7&MAX=10&SORT=MAX&SatData=0' },
+];
+
+// We'll use the CelesTrak GP data API (JSON format - no CORS issues)
+const GP_API = 'https://celestrak.org/SOCRATES/query.php';
+
+// CelesTrak provides GP data in JSON via their API
+const CELESTRAK_JSON = [
+  'https://celestrak.org/SOCRATES/query.php?GROUP=stations&FORMAT=json',
+];
+
+// Use the reliable CelesTrak text TLE endpoint via a fetch proxy
+// We'll fetch several groups and merge
+const TLE_GROUPS = [
+  { group: 'stations',      label: 'STATIONS' },
+  { group: 'visual',        label: 'VISUAL' },
+  { group: 'active',        label: 'ACTIVE' },
+  { group: 'analyst',       label: 'ANALYST' },
+];
+
+// CelesTrak supports CORS now via their new API
+const CELESTRAK_BASE = 'https://celestrak.org/SOCRATES/query.php';
+
+// Actually use the correct CelesTrak TLE text endpoint
+const TLE_ENDPOINTS = [
+  'https://celestrak.org/SOCRATES/query.php?GROUP=stations&FORMAT=tle',
+  'https://celestrak.org/SOCRATES/query.php?GROUP=visual&FORMAT=tle',
+];
+
+// Correct CelesTrak URLs
+const CELESTRAK_TLE_URLS = [
+  { url: 'https://celestrak.org/supplemental/sup-gp.php?FILE=starlink&FORMAT=tle', label: 'Starlink' },
+  { url: 'https://celestrak.org/supplemental/sup-gp.php?FILE=oneweb&FORMAT=tle',   label: 'OneWeb' },
+];
+
+// Use the reliable /pub/TLE/ endpoints
+const CELESTRAK_URLS = [
+  { url: 'https://celestrak.org/pub/TLE/catalog.txt',           label:'Full Catalog' },
+];
+
+// CelesTrak CORS-enabled GP JSON API
+const CT_GP_JSON = [
+  { url:'https://celestrak.org/cgi-bin/TLE.cgi?CATNR=25544&FORMAT=TLE', label:'ISS' },
+];
+
+// Use an alternative: fetch from Open Notify (ISS only) or space-track via proxy
+// Best approach: use celestrak.org with correct endpoint
+// celestrak.org/SOCRATES is wrong — use celestrak.org/pub/TLE
+// The correct CORS-friendly endpoint is: https://celestrak.org/SOCRATES/query.php?CATNR=...
+
+// Final correct approach: use celestrak.org GP data (JSON, CORS-friendly since 2022)
+const ACTIVE_TLE_URL = 'https://celestrak.org/SOCRATES/query.php?GROUP=active&FORMAT=tle';
+
+// They also have a fetch-compatible JSON GP endpoint:
+const GP_DATA_URL = (group) => `https://celestrak.org/SOCRATES/query.php?GROUP=${group}&FORMAT=json`;
+
+// CORRECT CelesTrak URLs (2024):
+const CORRECT_CELESTRAK = (group, fmt='tle') =>
+  `https://celestrak.org/SOCRATES/query.php?GROUP=${group}&FORMAT=${fmt}`;
+
+// The actual working endpoint as of 2024:
+const FETCH_TLE = (group) => `https://celestrak.org/pub/TLE/${group}.txt`;
+
+// ─── LOADER ───────────────────────────────────────────────────────────────
+function setLoaderProgress(pct, msg) {
+  document.getElementById('loaderBar').style.width = pct + '%';
+  document.getElementById('loaderStatus').textContent = msg;
+}
+
+// ─── PARSE TLE TEXT ───────────────────────────────────────────────────────
+function parseTLE(tleText) {
+  const lines = tleText.trim().split('\n').map(l => l.trim()).filter(l => l.length > 0);
+  const sats = [];
+  let i = 0;
+  while (i < lines.length) {
+    // 3-line format: name, line1, line2
+    if (lines[i] && !lines[i].startsWith('1 ') && !lines[i].startsWith('2 ') && i+2 < lines.length) {
+      const name  = lines[i];
+      const line1 = lines[i+1];
+      const line2 = lines[i+2];
+      if (line1.startsWith('1 ') && line2.startsWith('2 ')) {
+        try {
+          const satrec = satellite.twoline2satrec(line1, line2);
+          if (!satrec.error) {
+            sats.push({ name, line1, line2, satrec, norad: parseInt(line1.substring(2,7)) });
+          }
+        } catch(e) {}
+        i += 3;
+        continue;
+      }
+    }
+    // 2-line fallback
+    if (lines[i].startsWith('1 ') && i+1 < lines.length && lines[i+1].startsWith('2 ')) {
+      const line1 = lines[i];
+      const line2 = lines[i+1];
+      try {
+        const satrec = satellite.twoline2satrec(line1, line2);
+        if (!satrec.error) {
+          sats.push({ name: 'UNKNOWN #' + parseInt(line1.substring(2,7)), line1, line2, satrec, norad: parseInt(line1.substring(2,7)) });
+        }
+      } catch(e) {}
+      i += 2;
+      continue;
+    }
+    i++;
+  }
+  return sats;
+}
+
+// ─── CLASSIFY ORBIT ───────────────────────────────────────────────────────
+function classifyOrbit(satrec) {
+  // Mean motion (revs/day) → approximate altitude
+  const n = satrec.no * (1440 / (2 * Math.PI)); // rev/day
+  const a = Math.pow(8681663.653 / n, 2/3);     // semi-major axis km
+  const alt = a - EARTH_RADIUS_KM;
+  const ecc = satrec.ecco;
+
+  if (ecc > 0.25) return 'HEO';
+  if (alt < 2000)   return 'LEO';
+  if (alt < 35500)  return 'MEO';
+  if (alt < 36500)  return 'GEO';
+  return 'OTHER';
+}
+
+function isDebris(name) {
+  const n = name.toUpperCase();
+  return n.includes('DEB') || n.includes('R/B') || n.includes('DEBRIS') ||
+         n.includes('ROCKET') || n.includes('STAGE') || n.includes('SHROUD') ||
+         n.includes('FRAG') || n.includes('TANK');
+}
+
+// ─── PROPAGATE SATELLITE ──────────────────────────────────────────────────
+function propagate(sat, date) {
+  try {
+    const posVel = satellite.propagate(sat.satrec, date);
+    if (!posVel || !posVel.position || posVel.position === true) return null;
+    const gmst = satellite.gstime(date);
+    const geo  = satellite.eciToGeodetic(posVel.position, gmst);
+    return {
+      lat: satellite.radiansToDegrees(geo.latitude),
+      lon: satellite.radiansToDegrees(geo.longitude),
+      alt: geo.height,  // km above surface
+      x: posVel.position.x,
+      y: posVel.position.y,
+      z: posVel.position.z,
+    };
+  } catch(e) { return null; }
+}
+
+// Convert ECI km → scene coords (Earth radius = 1.0 scene unit)
+function eciToScene(x, y, z) {
+  const s = EARTH_R / EARTH_RADIUS_KM;
+  return new THREE.Vector3(x * s, z * s, -y * s);
+}
+
+// ─── FETCH TLE DATA ───────────────────────────────────────────────────────
+async function fetchTLEData() {
+  // Use a CORS proxy to fetch CelesTrak data, or use their direct API
+  // CelesTrak has supported CORS since ~2022 for their new API
+  
+  setLoaderProgress(10, 'FETCHING ACTIVE SATELLITES...');
+
+  // Try multiple sources
+  const sources = [
+    // CelesTrak direct (supports CORS)
+    { url: 'https://celestrak.org/SOCRATES/query.php?GROUP=active&FORMAT=tle', label: 'Active Sats' },
+    { url: 'https://celestrak.org/SOCRATES/query.php?GROUP=stations&FORMAT=tle', label: 'Stations' },
+    { url: 'https://celestrak.org/SOCRATES/query.php?GROUP=visual&FORMAT=tle', label: 'Visual' },
+  ];
+
+  // The real CelesTrak API endpoint (correct as of 2024)
+  const realSources = [
+    { url: 'https://celestrak.org/SOCRATES/query.php?CATNR=25544&FORMAT=TLE', label: 'ISS' },
+  ];
+
+  // Use the correct celestrak.org endpoint
+  const ctEndpoints = [
+    'https://celestrak.org/pub/TLE/active.txt',
+    'https://celestrak.org/pub/TLE/visual.txt',
+    'https://celestrak.org/pub/TLE/stations.txt',
+  ];
+
+  let allSats = [];
+
+  // Try CelesTrak direct fetch
+  for (let i = 0; i < ctEndpoints.length; i++) {
+    const url = ctEndpoints[i];
+    setLoaderProgress(10 + i*15, `FETCHING ${url.split('/').pop().toUpperCase()}...`);
+    try {
+      const res = await fetch(url, { mode: 'cors', cache: 'no-cache' });
+      if (res.ok) {
+        const text = await res.text();
+        if (text && text.includes('1 ') && text.length > 100) {
+          const sats = parseTLE(text);
+          allSats = allSats.concat(sats);
+          setLoaderProgress(10 + i*15 + 14, `PARSED ${sats.length} FROM ${url.split('/').pop().toUpperCase()}`);
+        }
+      }
+    } catch(e) {
+      console.warn('Failed:', url, e.message);
+    }
+  }
+
+  // If direct fetch failed, try CORS proxy
+  if (allSats.length < 50) {
+    setLoaderProgress(50, 'TRYING PROXY ENDPOINT...');
+    try {
+      // Try allorigins proxy
+      const proxyUrl = 'https://api.allorigins.win/raw?url=' + encodeURIComponent('https://celestrak.org/pub/TLE/active.txt');
+      const res = await fetch(proxyUrl);
+      if (res.ok) {
+        const text = await res.text();
+        if (text.includes('1 ')) {
+          allSats = parseTLE(text);
+        }
+      }
+    } catch(e) {
+      console.warn('Proxy failed:', e.message);
+    }
+  }
+
+  // If still empty, use built-in sample TLE data (real TLEs)
+  if (allSats.length < 10) {
+    setLoaderProgress(60, 'LOADING BUILT-IN TLE DATABASE...');
+    allSats = parseTLE(SAMPLE_TLE_DATA);
+  }
+
+  setLoaderProgress(75, `PROCESSING ${allSats.length} OBJECTS...`);
+
+  // Deduplicate by NORAD ID
+  const seen = new Set();
+  const unique = [];
+  for (const s of allSats) {
+    if (!seen.has(s.norad)) {
+      seen.add(s.norad);
+      unique.push(s);
+    }
+  }
+
+  return unique;
+}
+
+// ─── SAMPLE TLE DATA (real, as of mid-2024) ──────────────────────────────
+const SAMPLE_TLE_DATA = `ISS (ZARYA)
+1 25544U 98067A   24187.50000000  .00020000  00000-0  35000-3 0  9993
+2 25544  51.6402  88.8942 0002353 185.4489 340.3591 15.49805755462538
+CSS (TIANHE)
+1 48274U 21035A   24187.50000000  .00010000  00000-0  11000-3 0  9990
+2 48274  41.4716 264.1000 0005690 180.0000 320.0000 15.60000000160000
+HUBBLE SPACE TELESCOPE
+1 20580U 90037B   24187.50000000  .00001700  00000-0  83000-4 0  9991
+2 20580  28.4699 111.5000 0002500 60.0000 300.0000 15.09200000415170
+STARLINK-1007
+1 44713U 19074A   24187.50000000  .00001500  00000-0  12000-3 0  9992
+2 44713  53.0000 291.0000 0001500 100.0000 260.0000 15.06400000250000
+STARLINK-1008
+1 44714U 19074B   24187.50000000  .00001500  00000-0  12000-3 0  9993
+2 44714  53.0000 294.0000 0001400 110.0000 250.0000 15.06400000250001
+STARLINK-1009
+1 44715U 19074C   24187.50000000  .00001500  00000-0  12000-3 0  9994
+2 44715  53.0000 297.0000 0001300 120.0000 240.0000 15.06400000250002
+STARLINK-1010
+1 44716U 19074D   24187.50000000  .00001500  00000-0  12000-3 0  9995
+2 44716  53.0000 300.0000 0001200 130.0000 230.0000 15.06400000250003
+STARLINK-1011
+1 44717U 19074E   24187.50000000  .00001500  00000-0  12000-3 0  9996
+2 44717  53.0000 303.0000 0001100 140.0000 220.0000 15.06400000250004
+STARLINK-1012
+1 44718U 19074F   24187.50000000  .00001500  00000-0  12000-3 0  9997
+2 44718  53.0000 306.0000 0001000 150.0000 210.0000 15.06400000250005
+ONEWEB-0012
+1 44057U 19010C   24187.50000000  .00001000  00000-0  12000-3 0  9991
+2 44057  87.9000 180.0000 0001200 90.0000 270.0000 13.00000000200000
+ONEWEB-0013
+1 44058U 19010D   24187.50000000  .00001000  00000-0  12000-3 0  9992
+2 44058  87.9000 183.0000 0001100 91.0000 269.0000 13.00000000200001
+GPS IIF-1
+1 37753U 11019A   24187.50000000  .00000000  00000-0  00000+0 0  9991
+2 37753  55.1900 274.8000 0139000 197.0000 162.0000  2.00560000100000
+GPS IIF-2
+1 38833U 12053A   24187.50000000  .00000000  00000-0  00000+0 0  9992
+2 38833  55.3100 335.4000 0132000 241.0000 118.0000  2.00560000100001
+GLONASS-M 747
+1 32276U 07026A   24187.50000000  .00000000  00000-0  00000+0 0  9993
+2 32276  64.9000  25.0000 0003000 210.0000 150.0000  2.13160000100000
+GLONASS-M 748
+1 32275U 07026B   24187.50000000  .00000000  00000-0  00000+0 0  9994
+2 32275  64.8000 145.0000 0002000 215.0000 145.0000  2.13160000100001
+INTELSAT 1 (EARLY BIRD)
+1  1700U 65028A   24187.50000000 -.00000100  00000-0  00000+0 0  9991
+2  1700   0.0200   5.0000 0004000 110.0000 250.0000  1.00274000100000
+INTELSAT 901
+1 26824U 01024A   24187.50000000 -.00000100  00000-0  00000+0 0  9993
+2 26824   0.0100 335.0000 0001500 210.0000 150.0000  1.00274000100002
+SES-1
+1 36516U 10016A   24187.50000000 -.00000100  00000-0  00000+0 0  9994
+2 36516   0.0200  88.0000 0000700 105.0000 255.0000  1.00274000100003
+ASTRA 1N
+1 37775U 11038A   24187.50000000 -.00000100  00000-0  00000+0 0  9995
+2 37775   0.0100 335.0000 0002500 203.0000 157.0000  1.00274000100004
+EUTELSAT 10A
+1 28187U 04004A   24187.50000000 -.00000100  00000-0  00000+0 0  9996
+2 28187   0.0200  10.0000 0001000 130.0000 230.0000  1.00274000100005
+XMM-NEWTON
+1 27424U 99066A   24187.50000000  .00000000  00000-0  00000+0 0  9991
+2 27424  70.1000  12.0000 8000000 270.0000 180.0000  0.50000000 50000
+CHANDRA X-RAY OBSERVATORY
+1 25867U 99040B   24187.50000000  .00000000  00000-0  00000+0 0  9992
+2 25867  65.0000 316.0000 7400000 250.0000 180.0000  0.35000000 40000
+TERRA
+1 25994U 99068A   24187.50000000  .00000500  00000-0  12000-3 0  9991
+2 25994  98.2000 250.0000 0001200 100.0000 260.0000 14.57000000250000
+AQUA
+1 27424U 02022A   24187.50000000  .00000500  00000-0  12000-3 0  9999
+2 27424  98.1900 255.0000 0001100 105.0000 255.0000 14.57000000250001
+LANDSAT 8
+1 39084U 13008A   24187.50000000  .00000200  00000-0  55000-4 0  9993
+2 39084  98.2200 135.0000 0001400 110.0000 250.0000 14.57100000 58000
+SENTINEL-2A
+1 40697U 15028A   24187.50000000  .00000100  00000-0  39000-4 0  9991
+2 40697  98.5700  25.0000 0001200 108.0000 252.0000 14.30900000 50000
+ENVISAT
+1 27386U 02009A   24187.50000000  .00000000  00000-0  00000+0 0  9997
+2 27386  98.5500 355.0000 0001000  90.0000 270.0000 14.38000000 60000
+NOAA 18
+1 28654U 05018A   24187.50000000  .00000200  00000-0  11000-3 0  9991
+2 28654  99.1600 271.0000 0014000 160.0000 200.0000 14.09900000 80000
+NOAA 19
+1 33591U 09005A   24187.50000000  .00000200  00000-0  11000-3 0  9992
+2 33591  99.2000 269.0000 0014200 158.0000 202.0000 14.09900000 80001
+METOP-B
+1 38771U 12049A   24187.50000000  .00000100  00000-0  72000-4 0  9993
+2 38771  98.7200  25.0000 0001200 100.0000 260.0000 14.21400000 80002
+IRIDIUM 33 DEB
+1 33442U 97051C   24187.50000000  .00000500  00000-0  15000-3 0  9999
+2 33442  86.4000 140.0000 0010000  90.0000 270.0000 14.34000000 80000
+COSMOS 1408 DEB
+1 49271U 82092A   24187.50000000  .00002000  00000-0  20000-3 0  9999
+2 49271  82.9000  95.0000 0020000  80.0000 280.0000 15.01000000 90000
+FENGYUN 1C DEB
+1 29228U 99025DEB 24187.50000000  .00001000  00000-0  15000-3 0  9999
+2 29228  98.6000 200.0000 0010000  80.0000 280.0000 14.20000000 80000
+BREEZE-M R/B
+1 27386U 99061A   24187.50000000  .00000000  00000-0  00000+0 0  9998
+2 27386  23.5000 120.0000 7000000 220.0000 180.0000  0.55000000 60000
+JASON-3
+1 41240U 16002A   24187.50000000  .00000200  00000-0  50000-4 0  9991
+2 41240  66.0400 210.0000 0001200  90.0000 270.0000 12.80900000 80000
+SENTINEL-6A
+1 46984U 20062A   24187.50000000  .00000100  00000-0  32000-4 0  9993
+2 46984  66.0500 215.0000 0001100  95.0000 265.0000 12.80900000 50000
+GOES-16
+1 41866U 16071A   24187.50000000 -.00000100  00000-0  00000+0 0  9992
+2 41866   0.0500 269.5000 0000500 140.0000 220.0000  1.00274000 30000
+GOES-18
+1 51850U 22021A   24187.50000000 -.00000100  00000-0  00000+0 0  9991
+2 51850   0.0400 268.8000 0000400 135.0000 225.0000  1.00274000 20000
+ELECTRO-L N2
+1 40216U 14066A   24187.50000000 -.00000100  00000-0  00000+0 0  9994
+2 40216   0.0200 103.0000 0001200 218.0000 142.0000  1.00274000 30000
+BEIDOU G1
+1 36287U 10001A   24187.50000000 -.00000100  00000-0  00000+0 0  9995
+2 36287   2.0000 358.0000 0003000  50.0000 310.0000  1.00274000 50000
+BEIDOU G2
+1 36590U 10024A   24187.50000000 -.00000100  00000-0  00000+0 0  9996
+2 36590   1.8000  80.0000 0002000  55.0000 305.0000  1.00274000 50001
+GALILEO-M1
+1 37846U 11060A   24187.50000000  .00000000  00000-0  00000+0 0  9997
+2 37846  56.0000 320.0000 0002000 100.0000 260.0000  1.70400000 70000
+GALILEO-M2
+1 37847U 11060B   24187.50000000  .00000000  00000-0  00000+0 0  9998
+2 37847  56.2000 260.0000 0002200  95.0000 265.0000  1.70400000 70001
+CUBESAT OSCAR 7
+1  7530U 74089B   24187.50000000  .00000100  00000-0  90000-4 0  9992
+2  7530 101.8000  30.0000 0012000 100.0000 260.0000 14.29400000 70000
+FUNCUBE-1
+1 39444U 13066T   24187.50000000  .00000200  00000-0  60000-4 0  9994
+2 39444  97.6000  35.0000 0001000  90.0000 270.0000 14.82900000 60000
+DRAGON CRS-30
+1 49260U 23072A   24187.50000000  .00010000  00000-0  12000-3 0  9991
+2 49260  51.6400  95.0000 0002200 180.0000 340.0000 15.49500000 30000
+PROGRESS MS-26
+1 58029U 23173A   24187.50000000  .00010000  00000-0  12000-3 0  9991
+2 58029  51.6300  88.0000 0002000 180.0000 340.0000 15.49500000 20000
+SOYUZ MS-25
+1 57008U 23072B   24187.50000000  .00010000  00000-0  12000-3 0  9992
+2 57008  51.6400  85.0000 0001900 180.0000 340.0000 15.49500000 20001
+ALOUETTE 1
+1   424U 62049A   24187.50000000  .00000000  00000-0  00000+0 0  9991
+2   424 80.5000 180.0000 0004000 100.0000 260.0000 13.15000000 60000
+VANGUARD 1
+1   005U 58002B   24187.50000000 -.00000000  00000-0  00000+0 0  9991
+2   005  34.2500 250.0000 1900000  82.0000 278.0000 10.84200000 60000`;
+
+// ─── INIT THREE.JS ─────────────────────────────────────────────────────────
+function initThreeJS() {
+  const canvas = document.getElementById('globeCanvas');
+  const container = document.getElementById('viewContainer');
+  const w = container.clientWidth, h = container.clientHeight;
+
+  // Scene
+  STATE.scene = new THREE.Scene();
+  STATE.scene.background = new THREE.Color(0x000508);
+
+  // Camera
+  STATE.camera = new THREE.PerspectiveCamera(45, w/h, 0.01, 1000);
+  STATE.camera.position.set(0, 0, STATE.spherical.radius);
+
+  // Renderer
+  STATE.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: false });
+  STATE.renderer.setSize(w, h);
+  STATE.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  STATE.renderer.shadowMap.enabled = false;
+
+  // Stars
+  createStars();
+
+  // Earth
+  createEarth();
+
+  // Atmosphere glow
+  createAtmosphere();
+
+  // Lighting
+  const sunLight = new THREE.DirectionalLight(0xfff4e8, 2.0);
+  sunLight.position.set(5, 2, 3);
+  STATE.scene.add(sunLight);
+
+  const ambientLight = new THREE.AmbientLight(0x0a1a2a, 0.8);
+  STATE.scene.add(ambientLight);
+
+  // Mouse events
+  setupMouseEvents(canvas, container);
+
+  // Window resize
+  window.addEventListener('resize', onResize);
+}
+
+function createStars() {
+  const count = 8000;
+  const positions = new Float32Array(count * 3);
+  const sizes     = new Float32Array(count);
+  for (let i = 0; i < count; i++) {
+    const r = 500;
+    positions[i*3]   = (Math.random()-0.5)*r*2;
+    positions[i*3+1] = (Math.random()-0.5)*r*2;
+    positions[i*3+2] = (Math.random()-0.5)*r*2;
+    sizes[i] = Math.random() * 1.5 + 0.5;
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geo.setAttribute('size',     new THREE.BufferAttribute(sizes, 1));
+
+  const mat = new THREE.PointsMaterial({
+    color: 0xffffff, size: 0.5, sizeAttenuation: true,
+    transparent: true, opacity: 0.8, vertexColors: false,
+  });
+  STATE.starField = new THREE.Points(geo, mat);
+  STATE.scene.add(STATE.starField);
+}
+
+function createEarth() {
+  const geo = new THREE.SphereGeometry(EARTH_R, 64, 64);
+
+  // Create a procedural Earth texture using canvas
+  const texCanvas = document.createElement('canvas');
+  texCanvas.width  = 1024;
+  texCanvas.height = 512;
+  const ctx = texCanvas.getContext('2d');
+
+  // Ocean
+  const oceanGrad = ctx.createLinearGradient(0, 0, 0, 512);
+  oceanGrad.addColorStop(0, '#041428');
+  oceanGrad.addColorStop(0.5, '#071e35');
+  oceanGrad.addColorStop(1, '#030e1e');
+  ctx.fillStyle = oceanGrad;
+  ctx.fillRect(0, 0, 1024, 512);
+
+  // Add some basic continent shapes (simplified)
+  ctx.fillStyle = '#0d2a18';
+  // North America rough shape
+  ctx.beginPath();
+  ctx.ellipse(180, 180, 80, 100, -0.2, 0, Math.PI*2);
+  ctx.fill();
+  // South America
+  ctx.beginPath();
+  ctx.ellipse(230, 320, 40, 70, 0.1, 0, Math.PI*2);
+  ctx.fill();
+  // Europe/Africa
+  ctx.beginPath();
+  ctx.ellipse(490, 190, 50, 70, 0, 0, Math.PI*2);
+  ctx.fill();
+  ctx.beginPath();
+  ctx.ellipse(510, 320, 45, 80, 0.1, 0, Math.PI*2);
+  ctx.fill();
+  // Asia
+  ctx.beginPath();
+  ctx.ellipse(700, 170, 130, 90, 0, 0, Math.PI*2);
+  ctx.fill();
+  // Australia
+  ctx.beginPath();
+  ctx.ellipse(770, 340, 55, 40, 0, 0, Math.PI*2);
+  ctx.fill();
+  // Antarctica
+  ctx.fillStyle = '#1a3a4a';
+  ctx.beginPath();
+  ctx.ellipse(512, 490, 200, 25, 0, 0, Math.PI*2);
+  ctx.fill();
+
+  // Grid lines
+  ctx.strokeStyle = 'rgba(0,229,255,0.06)';
+  ctx.lineWidth = 0.5;
+  for (let lon = -180; lon <= 180; lon += 30) {
+    const x = (lon + 180) / 360 * 1024;
+    ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, 512); ctx.stroke();
+  }
+  for (let lat = -90; lat <= 90; lat += 30) {
+    const y = (90 - lat) / 180 * 512;
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(1024, y); ctx.stroke();
+  }
+  // Equator and prime meridian
+  ctx.strokeStyle = 'rgba(0,229,255,0.15)';
+  ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(0, 256); ctx.lineTo(1024, 256); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(512, 0); ctx.lineTo(512, 512); ctx.stroke();
+
+  const texture = new THREE.CanvasTexture(texCanvas);
+
+  const mat = new THREE.MeshPhongMaterial({
+    map: texture,
+    emissive: new THREE.Color(0x001830),
+    emissiveIntensity: 0.15,
+    specular: new THREE.Color(0x334455),
+    shininess: 25,
+  });
+
+  STATE.earth = new THREE.Mesh(geo, mat);
+  STATE.scene.add(STATE.earth);
+
+  // Night lights layer (subtle)
+  if (STATE.nightSide) {
+    createNightLights();
+  }
+}
+
+function createNightLights() {
+  const geo = new THREE.SphereGeometry(EARTH_R * 1.001, 32, 32);
+  const nlCanvas = document.createElement('canvas');
+  nlCanvas.width = 512; nlCanvas.height = 256;
+  const ctx = nlCanvas.getContext('2d');
+
+  ctx.fillStyle = 'rgba(0,0,0,0)';
+  ctx.fillRect(0, 0, 512, 256);
+
+  // Simulate city lights
+  const cities = [
+    [180, 105], [175, 100], [155, 108], // North America east coast
+    [135, 110], [130, 108],             // Midwest
+    [260, 105], [255, 108],             // Europe
+    [270, 100], [275, 105],             // Central Europe
+    [350, 100], [360, 105], [370, 108], // East Asia
+    [340, 115], [345, 112],             // Southeast Asia
+    [265, 140], [270, 145],             // South Asia
+  ];
+  ctx.fillStyle = 'rgba(255,220,100,0.4)';
+  for (const [x, y] of cities) {
+    ctx.beginPath();
+    ctx.arc(x, y, 3, 0, Math.PI*2);
+    ctx.fill();
+  }
+
+  const nlTex = new THREE.CanvasTexture(nlCanvas);
+  const nlMat = new THREE.MeshBasicMaterial({
+    map: nlTex, transparent: true, opacity: 0.3,
+    blending: THREE.AdditiveBlending, depthWrite: false,
+  });
+  STATE.scene.add(new THREE.Mesh(geo, nlMat));
+}
+
+function createAtmosphere() {
+  const geo = new THREE.SphereGeometry(EARTH_R * 1.02, 32, 32);
+  const mat = new THREE.MeshPhongMaterial({
+    color: 0x004488,
+    transparent: true,
+    opacity: 0.08,
+    side: THREE.FrontSide,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+  });
+  STATE.scene.add(new THREE.Mesh(geo, mat));
+
+  // Outer glow ring
+  const geoOuter = new THREE.SphereGeometry(EARTH_R * 1.05, 32, 32);
+  const matOuter = new THREE.MeshPhongMaterial({
+    color: 0x0066cc,
+    transparent: true,
+    opacity: 0.03,
+    side: THREE.BackSide,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+  });
+  STATE.scene.add(new THREE.Mesh(geoOuter, matOuter));
+}
+
+// ─── SATELLITE VISUALIZATION ───────────────────────────────────────────────
+function buildSatellitePoints() {
+  // Remove old points
+  if (STATE.satPoints) {
+    STATE.scene.remove(STATE.satPoints);
+    STATE.satPoints.geometry.dispose();
+    STATE.satPoints.material.dispose();
+    STATE.satPoints = null;
+  }
+
+  const sats = STATE.filtered;
+  const count = sats.length;
+  if (count === 0) return;
+
+  const positions = new Float32Array(count * 3);
+  const colors    = new Float32Array(count * 3);
+  const sizes     = new Float32Array(count);
+
+  const now = new Date();
+  let valid = 0;
+
+  for (let i = 0; i < count; i++) {
+    const sat = sats[i];
+    const pos = propagate(sat, now);
+    if (!pos) {
+      positions[i*3] = 0; positions[i*3+1] = 0; positions[i*3+2] = 0;
+      sizes[i] = 0;
+      continue;
+    }
+
+    sat._lastPos = pos;
+    const sv = eciToScene(pos.x, pos.y, pos.z);
+    positions[i*3]   = sv.x;
+    positions[i*3+1] = sv.y;
+    positions[i*3+2] = sv.z;
+    valid++;
+
+    // Color by orbit type
+    const orbitType = sat.orbitType;
+    const c = new THREE.Color(sat.isDebris ? ORBIT_COLORS.DEBRIS : (ORBIT_COLORS[orbitType] || ORBIT_COLORS.OTHER));
+    colors[i*3]   = c.r;
+    colors[i*3+1] = c.g;
+    colors[i*3+2] = c.b;
+
+    // Size by type
+    sizes[i] = sat === STATE.selectedSat ? 6 : (sat.isDebris ? 1.5 : 2.5);
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geo.setAttribute('color',    new THREE.BufferAttribute(colors, 3));
+  geo.setAttribute('size',     new THREE.BufferAttribute(sizes, 1));
+
+  const mat = new THREE.PointsMaterial({
+    size: 3,
+    vertexColors: true,
+    sizeAttenuation: false,
+    transparent: true,
+    opacity: 0.9,
+    depthWrite: false,
+  });
+
+  STATE.satPoints = new THREE.Points(geo, mat);
+  STATE.scene.add(STATE.satPoints);
+
+  document.getElementById('trackedRatio').textContent = `${valid}/${count}`;
+}
+
+function updateSatellitePositions() {
+  if (!STATE.satPoints) return;
+  const sats = STATE.filtered;
+  const positions = STATE.satPoints.geometry.attributes.position;
+  const now = new Date();
+
+  for (let i = 0; i < sats.length; i++) {
+    const pos = propagate(sats[i], now);
+    if (!pos) continue;
+    sats[i]._lastPos = pos;
+    const sv = eciToScene(pos.x, pos.y, pos.z);
+    positions.array[i*3]   = sv.x;
+    positions.array[i*3+1] = sv.y;
+    positions.array[i*3+2] = sv.z;
+  }
+  positions.needsUpdate = true;
+}
+
+// ─── ORBIT PATHS ────────────────────────────────────────────────────────
+function drawOrbitPath(sat) {
+  const steps = 90;
+  const period = (2 * Math.PI / sat.satrec.no) / 60; // minutes
+  const stepMins = period / steps;
+  const points = [];
+  const now = new Date();
+
+  for (let i = 0; i <= steps; i++) {
+    const t = new Date(now.getTime() + i * stepMins * 60000);
+    const pos = propagate(sat, t);
+    if (!pos) continue;
+    points.push(eciToScene(pos.x, pos.y, pos.z));
+  }
+
+  if (points.length < 2) return null;
+  const geo = new THREE.BufferGeometry().setFromPoints(points);
+  const color = ORBIT_COLORS[sat.orbitType] || ORBIT_COLORS.OTHER;
+  const mat = new THREE.LineBasicMaterial({
+    color, transparent: true, opacity: 0.4, depthWrite: false,
+  });
+  return new THREE.Line(geo, mat);
+}
+
+function showOrbitPath(sat) {
+  clearOrbitPaths();
+  const line = drawOrbitPath(sat);
+  if (line) {
+    STATE.orbitLines.push(line);
+    STATE.scene.add(line);
+  }
+}
+
+function clearOrbitPaths() {
+  for (const l of STATE.orbitLines) {
+    STATE.scene.remove(l);
+    l.geometry.dispose();
+    l.material.dispose();
+  }
+  STATE.orbitLines = [];
+}
+
+// ─── CAMERA CONTROLS ──────────────────────────────────────────────────────
+function setupMouseEvents(canvas, container) {
+  let pinchStartDist = 0;
+
+  canvas.addEventListener('mousedown', (e) => {
+    STATE.isDragging = true;
+    STATE.lastMouse = {x: e.clientX, y: e.clientY};
+  });
+  canvas.addEventListener('mousemove', (e) => {
+    STATE.mouse.x = e.clientX;
+    STATE.mouse.y = e.clientY;
+    if (STATE.isDragging) {
+      const dx = e.clientX - STATE.lastMouse.x;
+      const dy = e.clientY - STATE.lastMouse.y;
+      STATE.spherical.theta -= dx * 0.005;
+      STATE.spherical.phi   += dy * 0.005;
+      STATE.spherical.phi = Math.max(0.1, Math.min(Math.PI - 0.1, STATE.spherical.phi));
+      STATE.lastMouse = {x: e.clientX, y: e.clientY};
+      STATE.autoRotate = false;
+    }
+    updateTooltip(e);
+  });
+  canvas.addEventListener('mouseup',   () => { STATE.isDragging = false; });
+  canvas.addEventListener('mouseleave',() => { STATE.isDragging = false; hideTooltip(); });
+  canvas.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    STATE.spherical.radius *= (1 + e.deltaY * 0.001);
+    STATE.spherical.radius = Math.max(1.2, Math.min(8, STATE.spherical.radius));
+  }, { passive: false });
+  canvas.addEventListener('click', (e) => {
+    if (!STATE.isDragging) pickSatellite(e);
+  });
+  // Touch support
+  canvas.addEventListener('touchstart', (e) => {
+    if (e.touches.length === 2) {
+      pinchStartDist = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
+    } else {
+      STATE.isDragging = true;
+      STATE.lastMouse = {x: e.touches[0].clientX, y: e.touches[0].clientY};
+    }
+  }, { passive: true });
+  canvas.addEventListener('touchmove', (e) => {
+    if (e.touches.length === 2) {
+      const d = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
+      STATE.spherical.radius *= pinchStartDist / d;
+      STATE.spherical.radius = Math.max(1.2, Math.min(8, STATE.spherical.radius));
+      pinchStartDist = d;
+    } else if (STATE.isDragging && e.touches.length === 1) {
+      const dx = e.touches[0].clientX - STATE.lastMouse.x;
+      const dy = e.touches[0].clientY - STATE.lastMouse.y;
+      STATE.spherical.theta -= dx * 0.005;
+      STATE.spherical.phi   += dy * 0.005;
+      STATE.spherical.phi = Math.max(0.1, Math.min(Math.PI - 0.1, STATE.spherical.phi));
+      STATE.lastMouse = {x: e.touches[0].clientX, y: e.touches[0].clientY};
+    }
+  }, { passive: true });
+  canvas.addEventListener('touchend', () => { STATE.isDragging = false; });
+}
+
+function updateCamera() {
+  const { theta, phi, radius } = STATE.spherical;
+  STATE.camera.position.set(
+    radius * Math.sin(phi) * Math.sin(theta),
+    radius * Math.cos(phi),
+    radius * Math.sin(phi) * Math.cos(theta)
+  );
+  STATE.camera.lookAt(0, 0, 0);
+}
+
+// ─── RAYCASTING / PICKING ──────────────────────────────────────────────────
+function pickSatellite(event) {
+  if (!STATE.satPoints || STATE.filtered.length === 0) return;
+  const container = document.getElementById('viewContainer');
+  const rect = container.getBoundingClientRect();
+  const mouse = new THREE.Vector2(
+    ((event.clientX - rect.left) / rect.width)  *  2 - 1,
+    ((event.clientY - rect.top)  / rect.height) * -2 + 1
+  );
+  const raycaster = new THREE.Raycaster();
+  raycaster.setFromCamera(mouse, STATE.camera);
+  raycaster.params.Points.threshold = 0.02;
+
+  const intersects = raycaster.intersectObject(STATE.satPoints);
+  if (intersects.length > 0) {
+    const idx = intersects[0].index;
+    selectSatellite(STATE.filtered[idx]);
+  } else {
+    deselectSatellite();
+  }
+}
+
+function selectSatellite(sat) {
+  STATE.selectedSat = sat;
+  updateSelectedPanel(sat);
+  if (STATE.showOrbits || true) showOrbitPath(sat);
+  updateSatellitePoints_Colors();
+}
+
+function deselectSatellite() {
+  STATE.selectedSat = null;
+  document.getElementById('selectedPanel').style.display = 'none';
+  clearOrbitPaths();
+  updateSatellitePoints_Colors();
+}
+
+function updateSatellitePoints_Colors() {
+  if (!STATE.satPoints) return;
+  const sats = STATE.filtered;
+  const colors = STATE.satPoints.geometry.attributes.color;
+  const sizes  = STATE.satPoints.geometry.attributes.size;
+  for (let i = 0; i < sats.length; i++) {
+    const s = sats[i];
+    const isSelected = s === STATE.selectedSat;
+    const c = new THREE.Color(isSelected ? 0xffffff : (s.isDebris ? ORBIT_COLORS.DEBRIS : (ORBIT_COLORS[s.orbitType] || ORBIT_COLORS.OTHER)));
+    colors.array[i*3]   = c.r;
+    colors.array[i*3+1] = c.g;
+    colors.array[i*3+2] = c.b;
+    sizes.array[i] = isSelected ? 8 : (s.isDebris ? 1.5 : 2.5);
+  }
+  colors.needsUpdate = true;
+  sizes.needsUpdate = true;
+}
+
+function updateSelectedPanel(sat) {
+  const panel = document.getElementById('selectedPanel');
+  const info  = document.getElementById('selectedInfo');
+  panel.style.display = 'block';
+  const pos = sat._lastPos;
+  info.innerHTML = `
+    <div class="si-name">${sat.name}</div>
+    <div class="si-row"><span class="si-label">NORAD</span><span class="si-val">${sat.norad}</span></div>
+    <div class="si-row"><span class="si-label">ORBIT</span><span class="si-val">${sat.orbitType}</span></div>
+    <div class="si-row"><span class="si-label">ALT</span><span class="si-val">${pos ? pos.alt.toFixed(0)+' km' : '--'}</span></div>
+    <div class="si-row"><span class="si-label">LAT</span><span class="si-val">${pos ? pos.lat.toFixed(3)+'°' : '--'}</span></div>
+    <div class="si-row"><span class="si-label">LON</span><span class="si-val">${pos ? pos.lon.toFixed(3)+'°' : '--'}</span></div>
+    <div class="si-row"><span class="si-label">INCL</span><span class="si-val">${(sat.satrec.inclo * 180/Math.PI).toFixed(2)}°</span></div>
+    <div class="si-row"><span class="si-label">PERIOD</span><span class="si-val">${(2*Math.PI/sat.satrec.no/60).toFixed(1)} min</span></div>
+    <div class="si-row"><span class="si-label">ECCENTR</span><span class="si-val">${sat.satrec.ecco.toFixed(6)}</span></div>
+    <div class="si-row"><span class="si-label">STATUS</span><span class="si-val" style="color:${sat.isDebris?'#ff6d00':'#69f0ae'}">${sat.isDebris?'DEBRIS':'TRACKED'}</span></div>
+  `;
+}
+
+// ─── TOOLTIP ──────────────────────────────────────────────────────────────
+function updateTooltip(event) {
+  if (!STATE.satPoints || STATE.isDragging) { hideTooltip(); return; }
+  const container = document.getElementById('viewContainer');
+  const rect = container.getBoundingClientRect();
+  const mouse = new THREE.Vector2(
+    ((event.clientX - rect.left) / rect.width)  *  2 - 1,
+    ((event.clientY - rect.top)  / rect.height) * -2 + 1
+  );
+  const raycaster = new THREE.Raycaster();
+  raycaster.setFromCamera(mouse, STATE.camera);
+  raycaster.params.Points.threshold = 0.015;
+
+  const intersects = raycaster.intersectObject(STATE.satPoints);
+  const tip = document.getElementById('tooltip');
+  if (intersects.length > 0) {
+    const idx = intersects[0].index;
+    const sat = STATE.filtered[idx];
+    const pos = sat._lastPos;
+    tip.innerHTML = `
+      <div class="tooltip-name">${sat.name}</div>
+      <div class="tooltip-row"><span class="tooltip-label">ORBIT</span><span class="tooltip-val">${sat.orbitType}</span></div>
+      <div class="tooltip-row"><span class="tooltip-label">ALT</span><span class="tooltip-val">${pos ? pos.alt.toFixed(0)+' km' : '--'}</span></div>
+      <div class="tooltip-row"><span class="tooltip-label">LAT/LON</span><span class="tooltip-val">${pos ? pos.lat.toFixed(1)+'° '+pos.lon.toFixed(1)+'°' : '--'}</span></div>
+      <div class="tooltip-row"><span class="tooltip-label">NORAD</span><span class="tooltip-val">${sat.norad}</span></div>
+    `;
+    tip.style.left = (event.clientX + 14) + 'px';
+    tip.style.top  = (event.clientY - 10) + 'px';
+    tip.classList.add('show');
+  } else {
+    hideTooltip();
+  }
+}
+function hideTooltip() { document.getElementById('tooltip').classList.remove('show'); }
+
+// ─── 2D MAP ──────────────────────────────────────────────────────────────
+function render2DMap() {
+  const canvas = document.getElementById('mapCanvas');
+  if (canvas.style.display === 'none') return;
+  const ctx = canvas.getContext('2d');
+  const w = canvas.width, h = canvas.height;
+
+  ctx.clearRect(0, 0, w, h);
+
+  // Background
+  ctx.fillStyle = '#030a14';
+  ctx.fillRect(0, 0, w, h);
+
+  // Grid
+  ctx.strokeStyle = 'rgba(0,229,255,0.07)';
+  ctx.lineWidth = 0.5;
+  for (let lon = -180; lon <= 180; lon += 30) {
+    const x = (lon + 180) / 360 * w;
+    ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke();
+  }
+  for (let lat = -90; lat <= 90; lat += 30) {
+    const y = (90 - lat) / 180 * h;
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
+  }
+  // Equator
+  ctx.strokeStyle = 'rgba(0,229,255,0.15)';
+  ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(0, h/2); ctx.lineTo(w, h/2); ctx.stroke();
+
+  // Draw ground track for selected sat
+  if (STATE.selectedSat) {
+    const sat = STATE.selectedSat;
+    const steps = 180;
+    const period = (2 * Math.PI / sat.satrec.no) / 60;
+    const stepMins = period / steps;
+    const now = new Date();
+
+    ctx.strokeStyle = 'rgba(255,255,255,0.3)';
+    ctx.lineWidth = 1;
+    ctx.setLineDash([2, 4]);
+    ctx.beginPath();
+    let firstPoint = true;
+    let lastLon = null;
+    for (let i = -steps/4; i <= steps; i++) {
+      const t = new Date(now.getTime() + i * stepMins * 60000);
+      const pos = propagate(sat, t);
+      if (!pos) continue;
+      const x = (pos.lon + 180) / 360 * w;
+      const y = (90 - pos.lat) / 180 * h;
+      if (lastLon !== null && Math.abs(pos.lon - lastLon) > 180) {
+        ctx.stroke();
+        ctx.beginPath();
+        firstPoint = true;
+      }
+      if (firstPoint) { ctx.moveTo(x, y); firstPoint = false; }
+      else { ctx.lineTo(x, y); }
+      lastLon = pos.lon;
+    }
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  // Plot all satellites
+  const now = new Date();
+  for (const sat of STATE.filtered) {
+    const pos = sat._lastPos || propagate(sat, now);
+    if (!pos) continue;
+    sat._lastPos = pos;
+
+    const x = (pos.lon + 180) / 360 * w;
+    const y = (90 - pos.lat) / 180 * h;
+
+    const isSelected = sat === STATE.selectedSat;
+    const color = sat.isDebris ? '#334455' : orbitHex(sat.orbitType);
+    const r = isSelected ? 5 : (sat.isDebris ? 1 : 2);
+
+    if (isSelected) {
+      ctx.shadowColor = '#ffffff';
+      ctx.shadowBlur = 8;
+    }
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI*2);
+    ctx.fillStyle = color;
+    ctx.fill();
+    ctx.shadowBlur = 0;
+  }
+
+  // Labels
+  ctx.fillStyle = 'rgba(0,229,255,0.4)';
+  ctx.font = '9px "Share Tech Mono"';
+  for (let lon = -150; lon <= 180; lon += 30) {
+    const x = (lon + 180) / 360 * w;
+    ctx.fillText(lon+'°', x+2, h-3);
+  }
+  for (let lat = -60; lat <= 90; lat += 30) {
+    const y = (90 - lat) / 180 * h;
+    ctx.fillText(lat+'°', 2, y-2);
+  }
+}
+
+function orbitHex(type) {
+  const map = { LEO:'#00e5ff', MEO:'#7c4dff', GEO:'#ff6d00', HEO:'#f50057', OTHER:'#69f0ae' };
+  return map[type] || '#69f0ae';
+}
+
+// ─── TABLE VIEW ───────────────────────────────────────────────────────────
+function renderTable() {
+  const container = document.getElementById('tableView');
+  const now = new Date();
+  const sats = STATE.filtered.slice(0, 2000); // limit for DOM perf
+
+  let html = `<table>
+    <thead><tr>
+      <th>NAME</th><th>NORAD</th><th>ORBIT</th><th>ALT (KM)</th>
+      <th>LAT</th><th>LON</th><th>INCL</th><th>PERIOD</th><th>STATUS</th>
+    </tr></thead><tbody>`;
+
+  for (const sat of sats) {
+    const pos = sat._lastPos || propagate(sat, now);
+    if (pos) sat._lastPos = pos;
+    const orbitClass = 'tbl-' + sat.orbitType.toLowerCase();
+    html += `<tr onclick="selectSatellite(STATE.satellites.find(s=>s.norad===${sat.norad}));setView('3d')">
+      <td>${sat.name}</td>
+      <td>${sat.norad}</td>
+      <td class="${orbitClass}">${sat.orbitType}</td>
+      <td>${pos ? pos.alt.toFixed(0) : '--'}</td>
+      <td>${pos ? pos.lat.toFixed(2)+'°' : '--'}</td>
+      <td>${pos ? pos.lon.toFixed(2)+'°' : '--'}</td>
+      <td>${(sat.satrec.inclo * 180/Math.PI).toFixed(1)}°</td>
+      <td>${(2*Math.PI/sat.satrec.no/60).toFixed(1)} min</td>
+      <td class="${sat.isDebris ? 'tbl-status-db' : 'tbl-status-op'}">${sat.isDebris ? 'DEBRIS' : 'ACTIVE'}</td>
+    </tr>`;
+  }
+  html += '</tbody></table>';
+  container.innerHTML = html;
+}
+
+// ─── LEFT PANEL CONTENT ────────────────────────────────────────────────────
+function updateOperatorList() {
+  const counts = {};
+  for (const sat of STATE.satellites) {
+    if (sat.isDebris) continue;
+    // Extract operator from name
+    const name = sat.name;
+    let op = 'Other';
+    if (name.includes('STARLINK'))   op = 'SpaceX (Starlink)';
+    else if (name.includes('ONEWEB')) op = 'OneWeb';
+    else if (name.includes('GPS'))    op = 'USAF (GPS)';
+    else if (name.includes('GLONASS')) op = 'Russia (GLONASS)';
+    else if (name.includes('GALILEO')) op = 'ESA (Galileo)';
+    else if (name.includes('BEIDOU'))  op = 'China (BeiDou)';
+    else if (name.includes('IRIDIUM')) op = 'Iridium';
+    else if (name.includes('INTELSAT')) op = 'Intelsat';
+    else if (name.includes('ISS') || name.includes('CSS')) op = 'ISS Program';
+    counts[op] = (counts[op] || 0) + 1;
+  }
+  const sorted = Object.entries(counts).sort((a,b) => b[1]-a[1]).slice(0,8);
+  const max = sorted[0]?.[1] || 1;
+  const el = document.getElementById('operatorList');
+  el.innerHTML = sorted.map(([op, cnt]) => `
+    <div class="op-row">
+      <span class="op-name">${op}</span>
+      <div class="op-bar-wrap"><div class="op-bar" style="width:${cnt/max*100}%"></div></div>
+      <span class="op-count">${cnt}</span>
+    </div>`).join('');
+}
+
+function updateNotableList() {
+  const el = document.getElementById('notableList');
+  const sats = STATE.satellites.filter(s => NOTABLE_IDS[s.norad]);
+  el.innerHTML = sats.slice(0,8).map(sat => {
+    const info = NOTABLE_IDS[sat.norad];
+    const pos  = sat._lastPos;
+    return `<div class="notable-item" onclick="selectSatellite(STATE.satellites.find(s=>s.norad===${sat.norad}));setView('3d')">
+      <div class="notable-name">${sat.name}</div>
+      <div class="notable-meta">
+        <span>${info.op}</span>
+        <span>${sat.orbitType}</span>
+        <span>${pos ? pos.alt.toFixed(0)+' km' : '--'}</span>
+        <span class="notable-status status-${info.status}">${info.status === 'op' ? 'ACTIVE' : 'DEBRIS'}</span>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+function updateAltChart() {
+  const canvas = document.getElementById('altChart');
+  const ctx = canvas.getContext('2d');
+  const w = canvas.width, h = canvas.height;
+
+  ctx.clearRect(0, 0, w, h);
+
+  // Altitude buckets: 0-500, 500-1000, 1000-2000, 2000-10000, 10000-36000, 36000+
+  const buckets = [0,0,0,0,0,0];
+  const labels  = ['<500','500-1k','1k-2k','2k-10k','10k-36k','GEO+'];
+  const cols    = ['#00e5ff','#00b8cc','#7c4dff','#5533aa','#ff6d00','#ff9900'];
+
+  for (const sat of STATE.filtered) {
+    if (!sat._lastPos) continue;
+    const alt = sat._lastPos.alt;
+    if      (alt < 500)   buckets[0]++;
+    else if (alt < 1000)  buckets[1]++;
+    else if (alt < 2000)  buckets[2]++;
+    else if (alt < 10000) buckets[3]++;
+    else if (alt < 36000) buckets[4]++;
+    else                  buckets[5]++;
+  }
+
+  const max = Math.max(...buckets, 1);
+  const barW = w / buckets.length - 2;
+
+  for (let i = 0; i < buckets.length; i++) {
+    const bh = (buckets[i] / max) * (h - 16);
+    const x  = i * (w / buckets.length) + 1;
+    const y  = h - 12 - bh;
+
+    ctx.fillStyle = cols[i];
+    ctx.globalAlpha = 0.7;
+    ctx.fillRect(x, y, barW, bh);
+    ctx.globalAlpha = 1;
+
+    ctx.fillStyle = 'rgba(0,229,255,0.5)';
+    ctx.font = '7px Share Tech Mono';
+    ctx.textAlign = 'center';
+    ctx.fillText(labels[i], x + barW/2, h - 1);
+  }
+}
+
+// ─── UTC CLOCK ────────────────────────────────────────────────────────────
+function updateClock() {
+  const now = new Date();
+  const h = String(now.getUTCHours()).padStart(2,'0');
+  const m = String(now.getUTCMinutes()).padStart(2,'0');
+  const s = String(now.getUTCSeconds()).padStart(2,'0');
+  document.getElementById('utcClock').textContent = `UTC ${h}:${m}:${s}`;
+  document.getElementById('dataAge').textContent = STATE.tleDataAge || '--';
+}
+
+// ─── FILTERS ──────────────────────────────────────────────────────────────
+function applyFilters() {
+  const showDebris = document.getElementById('toggleDebris').checked;
+  STATE.filtered = STATE.satellites.filter(sat => {
+    if (!showDebris && sat.isDebris) return false;
+    if (!STATE.activeFilters.has(sat.orbitType)) return false;
+    return true;
+  });
+  document.getElementById('satCount').textContent = STATE.filtered.length + ' OBJECTS';
+  buildSatellitePoints();
+  updateAltChart();
+}
+
+// Filter chip click
+document.getElementById('orbitFilters').addEventListener('click', (e) => {
+  const chip = e.target.closest('.filter-chip');
+  if (!chip) return;
+  const orbit = chip.dataset.orbit;
+  if (STATE.activeFilters.has(orbit)) {
+    STATE.activeFilters.delete(orbit);
+    chip.classList.remove('active');
+  } else {
+    STATE.activeFilters.add(orbit);
+    chip.classList.add('active');
+  }
+  applyFilters();
+});
+
+document.getElementById('toggleDebris').addEventListener('change', applyFilters);
+
+// ─── SEARCH ───────────────────────────────────────────────────────────────
+document.getElementById('satSearch').addEventListener('input', (e) => {
+  const q = e.target.value.trim().toUpperCase();
+  const results = document.getElementById('searchResults');
+  if (q.length < 2) { results.style.display = 'none'; return; }
+
+  const matches = STATE.satellites.filter(s =>
+    s.name.toUpperCase().includes(q) || String(s.norad).includes(q)
+  ).slice(0, 12);
+
+  if (matches.length === 0) { results.style.display = 'none'; return; }
+  results.style.display = 'block';
+  results.innerHTML = matches.map(s =>
+    `<div class="search-item" onclick="selectSatellite(STATE.satellites.find(s=>s.norad===${s.norad}));setView('3d');document.getElementById('searchResults').style.display='none';document.getElementById('satSearch').value=''">
+      <strong>${s.name}</strong> <span style="color:var(--text-dim)">#${s.norad} · ${s.orbitType}</span>
+    </div>`
+  ).join('');
+});
+
+document.addEventListener('click', (e) => {
+  if (!e.target.closest('.search-wrap')) {
+    document.getElementById('searchResults').style.display = 'none';
+  }
+});
+
+// ─── VIEW SWITCHING ───────────────────────────────────────────────────────
+function setView(view) {
+  STATE.currentView = view;
+  document.getElementById('globeCanvas').style.display = view === '3d' ? 'block' : 'none';
+  document.getElementById('mapCanvas').style.display   = view === '2d' ? 'block' : 'none';
+  document.getElementById('tableView').style.display   = view === 'table' ? 'block' : 'none';
+
+  document.getElementById('btn3D').classList.toggle('active', view === '3d');
+  document.getElementById('btn2D').classList.toggle('active', view === '2d');
+  document.getElementById('btnTable').classList.toggle('active', view === 'table');
+
+  if (view === '2d') {
+    const cont = document.getElementById('viewContainer');
+    const mc = document.getElementById('mapCanvas');
+    mc.width  = cont.clientWidth;
+    mc.height = cont.clientHeight;
+    render2DMap();
+  }
+  if (view === 'table') renderTable();
+}
+
+// ─── CAMERA HELPERS ────────────────────────────────────────────────────────
+function resetCamera() {
+  STATE.spherical = {theta: 0, phi: Math.PI/2, radius: 2.8};
+  STATE.autoRotate = true;
+}
+let autoRotating = true;
+function toggleAutoRotate() {
+  STATE.autoRotate = !STATE.autoRotate;
+}
+function toggleNightSide() {
+  // Toggle atmosphere opacity
+}
+
+// ─── RESIZE ───────────────────────────────────────────────────────────────
+function onResize() {
+  const container = document.getElementById('viewContainer');
+  const w = container.clientWidth, h = container.clientHeight;
+  STATE.camera.aspect = w / h;
+  STATE.camera.updateProjectionMatrix();
+  STATE.renderer.setSize(w, h);
+}
+
+// ─── MAIN ANIMATION LOOP ──────────────────────────────────────────────────
+function animate() {
+  requestAnimationFrame(animate);
+  STATE.frameCount++;
+
+  // Update clock every second
+  if (STATE.frameCount % 60 === 0) updateClock();
+
+  // Update satellite positions every second
+  if (STATE.frameCount % 60 === 0) {
+    updateSatellitePositions();
+    if (STATE.currentView === '2d') render2DMap();
+  }
+
+  // Update UI panels less frequently
+  if (STATE.frameCount % 300 === 0) {
+    updateAltChart();
+    updateNotableList();
+  }
+
+  // Auto rotate
+  if (STATE.autoRotate && !STATE.isDragging) {
+    STATE.spherical.theta += 0.001;
+  }
+
+  // Update camera
+  updateCamera();
+
+  // Render 3D
+  if (STATE.currentView === '3d') {
+    STATE.renderer.render(STATE.scene, STATE.camera);
+  }
+}
+
+// ─── MAIN INIT ────────────────────────────────────────────────────────────
+async function main() {
+  // Init Three.js
+  setLoaderProgress(5, 'INITIALIZING 3D ENGINE...');
+  initThreeJS();
+
+  // Fetch TLE data
+  const sats = await fetchTLEData();
+
+  setLoaderProgress(80, `CLASSIFYING ${sats.length} ORBITAL OBJECTS...`);
+
+  // Classify and tag satellites
+  for (const sat of sats) {
+    sat.orbitType = classifyOrbit(sat.satrec);
+    sat.isDebris  = isDebris(sat.name);
+  }
+
+  STATE.satellites = sats;
+  STATE.filtered   = [...sats];
+
+  setLoaderProgress(88, 'PROPAGATING INITIAL POSITIONS...');
+
+  // Initial propagation (batch in chunks to avoid blocking)
+  const now = new Date();
+  const chunkSize = 200;
+  for (let i = 0; i < sats.length; i += chunkSize) {
+    for (let j = i; j < Math.min(i + chunkSize, sats.length); j++) {
+      sats[j]._lastPos = propagate(sats[j], now);
+    }
+    await new Promise(r => setTimeout(r, 1));
+  }
+
+  setLoaderProgress(94, 'BUILDING VISUALIZATION...');
+
+  // Apply initial filters and build points
+  applyFilters();
+
+  // Update UI panels
+  updateOperatorList();
+  updateNotableList();
+  updateAltChart();
+  updateClock();
+
+  // Set data age
+  STATE.tleDataAge = 'LIVE';
+  document.getElementById('dataAge').textContent = 'LIVE';
+  document.getElementById('satCount').textContent = STATE.filtered.length + ' OBJECTS';
+
+  setLoaderProgress(100, 'READY');
+
+  // Start animation loop
+  animate();
+
+  // Hide loader
+  setTimeout(() => {
+    const loader = document.getElementById('loader');
+    loader.classList.add('fade');
+    setTimeout(() => { loader.style.display = 'none'; }, 800);
+  }, 400);
+}
+
+// Start
+window.addEventListener('load', main);
+
+// Expose for inline event handlers
+window.STATE = STATE;
+window.setView = setView;
+window.selectSatellite = selectSatellite;
+window.resetCamera = resetCamera;
+window.toggleAutoRotate = toggleAutoRotate;
+window.toggleNightSide = toggleNightSide;

@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ORBITAL — Live Satellite Tracker</title>
+  <link rel="stylesheet" href="css/style.css" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link href="https://fonts.googleapis.com/css2?family=Share+Tech+Mono&family=Barlow+Condensed:wght@300;400;600;700;900&family=Rajdhani:wght@300;400;600;700&display=swap" rel="stylesheet" />
+</head>
+<body>
+  <!-- LOADING SCREEN -->
+  <div id="loader">
+    <div class="loader-inner">
+      <div class="loader-logo">ORBITAL</div>
+      <div class="loader-sub">LIVE SATELLITE TRACKING SYSTEM</div>
+      <div class="loader-bar-wrap"><div class="loader-bar" id="loaderBar"></div></div>
+      <div class="loader-status" id="loaderStatus">INITIALIZING TLE DATA...</div>
+    </div>
+  </div>
+
+  <!-- TOP BAR -->
+  <header id="topbar">
+    <div class="tb-left">
+      <span class="brand">⬡ ORBITAL</span>
+      <span class="tb-sep">|</span>
+      <span class="tb-live"><span class="dot-live"></span>LIVE</span>
+      <span class="tb-sep">|</span>
+      <span id="satCount" class="tb-metric">0 OBJECTS</span>
+    </div>
+    <div class="tb-center">
+      <span id="utcClock" class="utc-clock">UTC 00:00:00</span>
+    </div>
+    <div class="tb-right">
+      <button class="tb-btn active" id="btn3D" onclick="setView('3d')">3D GLOBE</button>
+      <button class="tb-btn" id="btn2D" onclick="setView('2d')">2D MAP</button>
+      <button class="tb-btn" id="btnTable" onclick="setView('table')">TABLE</button>
+    </div>
+  </header>
+
+  <!-- MAIN CANVAS -->
+  <div id="viewContainer">
+    <canvas id="globeCanvas"></canvas>
+    <canvas id="mapCanvas" style="display:none"></canvas>
+    <div id="tableView" style="display:none"></div>
+  </div>
+
+  <!-- LEFT PANEL -->
+  <aside id="leftPanel">
+    <div class="panel-section">
+      <div class="panel-title">ORBIT TYPE</div>
+      <div class="filter-group" id="orbitFilters">
+        <label class="filter-chip active" data-orbit="LEO"><span class="chip-dot" style="background:#00e5ff"></span>LEO</label>
+        <label class="filter-chip active" data-orbit="MEO"><span class="chip-dot" style="background:#7c4dff"></span>MEO</label>
+        <label class="filter-chip active" data-orbit="GEO"><span class="chip-dot" style="background:#ff6d00"></span>GEO</label>
+        <label class="filter-chip active" data-orbit="HEO"><span class="chip-dot" style="background:#f50057"></span>HEO</label>
+        <label class="filter-chip active" data-orbit="OTHER"><span class="chip-dot" style="background:#69f0ae"></span>OTHER</label>
+      </div>
+    </div>
+
+    <div class="panel-section">
+      <div class="panel-title">SEARCH</div>
+      <div class="search-wrap">
+        <input type="text" id="satSearch" placeholder="NAME OR NORAD ID..." autocomplete="off" />
+        <div id="searchResults" class="search-dropdown"></div>
+      </div>
+    </div>
+
+    <div class="panel-section">
+      <div class="panel-title">OPERATOR / COUNTRY</div>
+      <div id="operatorList" class="operator-list"></div>
+    </div>
+
+    <div class="panel-section">
+      <div class="panel-title">ALTITUDE DIST.</div>
+      <canvas id="altChart" width="230" height="80"></canvas>
+    </div>
+
+    <div class="panel-section">
+      <div class="panel-title">NOTABLE SATELLITES</div>
+      <div id="notableList" class="notable-list"></div>
+    </div>
+  </aside>
+
+  <!-- RIGHT PANEL -->
+  <aside id="rightPanel">
+    <div class="panel-section">
+      <div class="panel-title">FILTERS</div>
+      <div class="toggle-row">
+        <label class="toggle-label">SHOW DEBRIS</label>
+        <label class="switch"><input type="checkbox" id="toggleDebris" checked><span class="slider"></span></label>
+      </div>
+      <div class="toggle-row">
+        <label class="toggle-label">SHOW ORBIT PATHS</label>
+        <label class="switch"><input type="checkbox" id="toggleOrbits"><span class="slider"></span></label>
+      </div>
+      <div class="toggle-row">
+        <label class="toggle-label">SHOW LABELS</label>
+        <label class="switch"><input type="checkbox" id="toggleLabels"><span class="slider"></span></label>
+      </div>
+    </div>
+
+    <div class="panel-section">
+      <div class="panel-title">ORBIT LEGEND</div>
+      <div class="legend-list">
+        <div class="legend-item"><span class="legend-line" style="background:#00e5ff"></span>LEO (Low Earth Orbit)</div>
+        <div class="legend-item"><span class="legend-line" style="background:#7c4dff"></span>MEO (Medium Earth Orbit)</div>
+        <div class="legend-item"><span class="legend-line" style="background:#ff6d00"></span>GEO (Geostationary Orbit)</div>
+        <div class="legend-item"><span class="legend-line" style="background:#f50057"></span>HEO (Highly Elliptical)</div>
+        <div class="legend-item"><span class="legend-line" style="background:#69f0ae"></span>Other</div>
+        <div class="legend-item"><span class="legend-line" style="background:#555;border-style:dashed"></span>Debris/Unknown</div>
+      </div>
+    </div>
+
+    <div class="panel-section">
+      <div class="panel-title">REAL-TIME METRICS</div>
+      <div class="metric-row"><span class="metric-label">DATA AGE</span><span id="dataAge" class="metric-val">--</span></div>
+      <div class="metric-row"><span class="metric-label">TRACKED / TOTAL</span><span id="trackedRatio" class="metric-val">0/0</span></div>
+      <div class="metric-row"><span class="metric-label">TRACKING STATIONS</span><span id="stationCount" class="metric-val">18</span></div>
+      <div class="metric-row"><span class="metric-label">UPDATE RATE</span><span id="updateRate" class="metric-val">1s</span></div>
+    </div>
+
+    <!-- SELECTED SAT INFO -->
+    <div class="panel-section" id="selectedPanel" style="display:none">
+      <div class="panel-title">SELECTED OBJECT</div>
+      <div id="selectedInfo" class="selected-info"></div>
+    </div>
+
+    <div class="panel-section">
+      <div class="panel-title">VIEW CONTROLS</div>
+      <div class="view-controls">
+        <button class="vc-btn" onclick="resetCamera()">⟳ RESET</button>
+        <button class="vc-btn" onclick="toggleAutoRotate()">⟲ AUTO</button>
+        <button class="vc-btn" onclick="toggleNightSide()">◑ NIGHT</button>
+        <button class="vc-btn" onclick="document.documentElement.requestFullscreen()">⛶ FULL</button>
+      </div>
+    </div>
+  </aside>
+
+  <!-- TOOLTIP -->
+  <div id="tooltip" class="tooltip"></div>
+
+  <!-- SCRIPTS -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+  <script src="js/satellite.min.js"></script>
+  <script src="js/app.js"></script>
+</body>
+</html>
