@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ORBITAL — Live Satellite Tracker</title>
+  <title>TheSatTrack - Live Satellite Tracker</title>
   <link rel="stylesheet" href="css/style.css" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link href="https://fonts.googleapis.com/css2?family=Share+Tech+Mono&family=Barlow+Condensed:wght@300;400;600;700;900&family=Rajdhani:wght@300;400;600;700&display=swap" rel="stylesheet" />
@@ -12,7 +12,7 @@
   <!-- LOADING SCREEN -->
   <div id="loader">
     <div class="loader-inner">
-      <div class="loader-logo">ORBITAL</div>
+      <div class="loader-logo">TheSatTrack</div>
       <div class="loader-sub">LIVE SATELLITE TRACKING SYSTEM</div>
       <div class="loader-bar-wrap"><div class="loader-bar" id="loaderBar"></div></div>
       <div class="loader-status" id="loaderStatus">INITIALIZING TLE DATA...</div>
@@ -22,7 +22,7 @@
   <!-- TOP BAR -->
   <header id="topbar">
     <div class="tb-left">
-      <span class="brand">⬡ ORBITAL</span>
+      <span class="brand">TheSatTrack</span>
       <span class="tb-sep">|</span>
       <span class="tb-live"><span class="dot-live"></span>LIVE</span>
       <span class="tb-sep">|</span>
@@ -43,6 +43,11 @@
     <canvas id="globeCanvas"></canvas>
     <canvas id="mapCanvas" style="display:none"></canvas>
     <div id="tableView" style="display:none"></div>
+    <div id="missionBadge" aria-hidden="true">
+      <span class="badge-live"><span class="dot-live"></span>LIVE</span>
+      <strong>EVERY SATELLITE<br>ORBITING EARTH</strong>
+      <span>3D orbital field with compressed altitude levels</span>
+    </div>
   </div>
 
   <!-- LEFT PANEL -->
@@ -56,6 +61,11 @@
         <label class="filter-chip active" data-orbit="HEO"><span class="chip-dot" style="background:#f50057"></span>HEO</label>
         <label class="filter-chip active" data-orbit="OTHER"><span class="chip-dot" style="background:#69f0ae"></span>OTHER</label>
       </div>
+    </div>
+
+    <div class="panel-section">
+      <div class="panel-title">SATELLITE LEVELS</div>
+      <div id="levelSummary" class="level-summary"></div>
     </div>
 
     <div class="panel-section">
@@ -95,6 +105,10 @@
         <label class="switch"><input type="checkbox" id="toggleOrbits"><span class="slider"></span></label>
       </div>
       <div class="toggle-row">
+        <label class="toggle-label">SHOW LEVELS</label>
+        <label class="switch"><input type="checkbox" id="toggleLevels" checked><span class="slider"></span></label>
+      </div>
+      <div class="toggle-row">
         <label class="toggle-label">SHOW LABELS</label>
         <label class="switch"><input type="checkbox" id="toggleLabels"><span class="slider"></span></label>
       </div>
@@ -129,10 +143,10 @@
     <div class="panel-section">
       <div class="panel-title">VIEW CONTROLS</div>
       <div class="view-controls">
-        <button class="vc-btn" onclick="resetCamera()">⟳ RESET</button>
-        <button class="vc-btn" onclick="toggleAutoRotate()">⟲ AUTO</button>
-        <button class="vc-btn" onclick="toggleNightSide()">◑ NIGHT</button>
-        <button class="vc-btn" onclick="document.documentElement.requestFullscreen()">⛶ FULL</button>
+        <button class="vc-btn" onclick="resetCamera()">RESET</button>
+        <button class="vc-btn" onclick="toggleAutoRotate()">AUTO</button>
+        <button class="vc-btn" onclick="toggleNightSide()">NIGHT</button>
+        <button class="vc-btn" onclick="document.documentElement.requestFullscreen()">FULL</button>
       </div>
     </div>
   </aside>

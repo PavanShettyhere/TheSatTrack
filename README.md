@@ -1,6 +1,6 @@
-# ORBITAL — Live Satellite Tracker
+# TheSatTrack
 
-A production-grade, real-time satellite tracking website with 3D globe, 2D map, and table views. Uses live TLE data from CelesTrak and SGP4/SDP4 orbital propagation.
+A production-grade, real-time satellite tracking website with a cinematic 3D Earth, compressed satellite altitude levels, 2D map, and table views. Uses live TLE data from CelesTrak and SGP4/SDP4 orbital propagation.
 
 ---
 
@@ -8,7 +8,8 @@ A production-grade, real-time satellite tracking website with 3D globe, 2D map, 
 
 - **Live TLE Data** — Fetches real Two-Line Element sets from CelesTrak (active satellites, visual satellites, stations)
 - **SGP4/SDP4 Propagation** — satellite.js library for accurate real-time orbital position calculation
-- **3D WebGL Globe** — Three.js rendered Earth with drag/zoom/rotate, star field, atmosphere
+- **3D WebGL Globe** — Three.js rendered Earth with procedural continents, clouds, night lights, star field, and atmosphere
+- **Satellite Altitude Levels** — LEO / MEO / GEO / HEO shells keep every orbital layer readable around Earth
 - **2D Mercator Map** — Ground tracks, position overlay, lat/lon grid
 - **Table View** — Sortable list of all tracked objects with live position data
 - **Orbit Classification** — LEO / MEO / GEO / HEO / Other based on altitude and eccentricity

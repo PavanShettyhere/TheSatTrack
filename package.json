@@ -1,5 +1,5 @@
 {
-  "name": "orbital-satellite-tracker",
+  "name": "thesattrack",
   "version": "1.0.0",
   "description": "Live satellite tracker with 3D globe, real TLE data, SGP4/SDP4 propagation",
   "main": "proxy-server.js",
