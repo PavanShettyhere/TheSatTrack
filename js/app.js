@@ -35,6 +35,7 @@ const STATE = {
   spherical: {theta: 0, phi: Math.PI/2, radius: 4.2},
   currentView: '3d',
   tleDataAge: null,
+  dataSource: 'INITIALIZING',
   frameCount: 0,
 };
 
@@ -61,6 +62,30 @@ const ORBIT_LEVELS = {
 
 const MAX_DISPLAY_ALT_KM = 60000;
 const ALTITUDE_DISPLAY_DEPTH = 1.45;
+const TLE_CACHE_TTL_MS = 2 * 60 * 60 * 1000;
+const POSITION_UPDATE_FRAMES = 180;
+
+const CELESTRAK_GROUPS = [
+  { group:'active', label:'Active satellites', required:true },
+  { group:'starlink', label:'Starlink constellation' },
+  { group:'oneweb', label:'OneWeb constellation' },
+  { group:'analyst', label:'Analyst objects' },
+  { group:'cosmos-1408-debris', label:'Cosmos 1408 debris' },
+  { group:'fengyun-1c-debris', label:'Fengyun 1C debris' },
+  { group:'iridium-33-debris', label:'Iridium 33 debris' },
+  { group:'cosmos-2251-debris', label:'Cosmos 2251 debris' },
+  { group:'gps-ops', label:'GPS constellation' },
+  { group:'glo-ops', label:'GLONASS constellation' },
+  { group:'galileo', label:'Galileo constellation' },
+  { group:'beidou', label:'BeiDou constellation' },
+  { group:'iridium-next', label:'Iridium NEXT' },
+  { group:'resource', label:'Earth resources' },
+  { group:'weather', label:'Weather satellites' },
+  { group:'science', label:'Science missions' },
+  { group:'amateur', label:'Amateur radio satellites' },
+  { group:'stations', label:'Space stations' },
+  { group:'visual', label:'Bright visual objects' },
+];
 
 // Notable satellites NORAD IDs
 const NOTABLE_IDS = {
@@ -73,70 +98,9 @@ const NOTABLE_IDS = {
 };
 
 // ─── TLE DATA SOURCES ──────────────────────────────────────────────────────
-// CelesTrak CORS proxy via a public endpoint
-const TLE_SOURCES = [
-  { name:'STATIONS',   url:'https://celestrak.org/SOCRATES/query.php?CATNR=25544&TIMEFRAME=7&MAX=10&SORT=MAX&SatData=0' },
-];
-
-// We'll use the CelesTrak GP data API (JSON format - no CORS issues)
-const GP_API = 'https://celestrak.org/SOCRATES/query.php';
-
-// CelesTrak provides GP data in JSON via their API
-const CELESTRAK_JSON = [
-  'https://celestrak.org/SOCRATES/query.php?GROUP=stations&FORMAT=json',
-];
-
-// Use the reliable CelesTrak text TLE endpoint via a fetch proxy
-// We'll fetch several groups and merge
-const TLE_GROUPS = [
-  { group: 'stations',      label: 'STATIONS' },
-  { group: 'visual',        label: 'VISUAL' },
-  { group: 'active',        label: 'ACTIVE' },
-  { group: 'analyst',       label: 'ANALYST' },
-];
-
-// CelesTrak supports CORS now via their new API
-const CELESTRAK_BASE = 'https://celestrak.org/SOCRATES/query.php';
-
-// Actually use the correct CelesTrak TLE text endpoint
-const TLE_ENDPOINTS = [
-  'https://celestrak.org/SOCRATES/query.php?GROUP=stations&FORMAT=tle',
-  'https://celestrak.org/SOCRATES/query.php?GROUP=visual&FORMAT=tle',
-];
-
-// Correct CelesTrak URLs
-const CELESTRAK_TLE_URLS = [
-  { url: 'https://celestrak.org/supplemental/sup-gp.php?FILE=starlink&FORMAT=tle', label: 'Starlink' },
-  { url: 'https://celestrak.org/supplemental/sup-gp.php?FILE=oneweb&FORMAT=tle',   label: 'OneWeb' },
-];
-
-// Use the reliable /pub/TLE/ endpoints
-const CELESTRAK_URLS = [
-  { url: 'https://celestrak.org/pub/TLE/catalog.txt',           label:'Full Catalog' },
-];
-
-// CelesTrak CORS-enabled GP JSON API
-const CT_GP_JSON = [
-  { url:'https://celestrak.org/cgi-bin/TLE.cgi?CATNR=25544&FORMAT=TLE', label:'ISS' },
-];
-
-// Use an alternative: fetch from Open Notify (ISS only) or space-track via proxy
-// Best approach: use celestrak.org with correct endpoint
-// celestrak.org/SOCRATES is wrong - use celestrak.org/pub/TLE
-// The correct CORS-friendly endpoint is: https://celestrak.org/SOCRATES/query.php?CATNR=...
-
-// Final correct approach: use celestrak.org GP data (JSON, CORS-friendly since 2022)
-const ACTIVE_TLE_URL = 'https://celestrak.org/SOCRATES/query.php?GROUP=active&FORMAT=tle';
-
-// They also have a fetch-compatible JSON GP endpoint:
-const GP_DATA_URL = (group) => `https://celestrak.org/SOCRATES/query.php?GROUP=${group}&FORMAT=json`;
-
-// CORRECT CelesTrak URLs (2024):
-const CORRECT_CELESTRAK = (group, fmt='tle') =>
-  `https://celestrak.org/SOCRATES/query.php?GROUP=${group}&FORMAT=${fmt}`;
-
-// The actual working endpoint as of 2024:
-const FETCH_TLE = (group) => `https://celestrak.org/pub/TLE/${group}.txt`;
+// CelesTrak GP queries replace the removed legacy /pub/TLE/*.txt files.
+const CELESTRAK_GP_TLE = (group) =>
+  `https://celestrak.org/NORAD/elements/gp.php?GROUP=${encodeURIComponent(group.toUpperCase())}&FORMAT=tle`;
 
 // ─── LOADER ───────────────────────────────────────────────────────────────
 function setLoaderProgress(pct, msg) {
@@ -241,74 +205,36 @@ function sceneRadiusForAltitude(altitudeKm) {
 
 // ─── FETCH TLE DATA ───────────────────────────────────────────────────────
 async function fetchTLEData() {
-  // Use a CORS proxy to fetch CelesTrak data, or use their direct API
-  // CelesTrak has supported CORS since ~2022 for their new API
-  
-  setLoaderProgress(10, 'FETCHING ACTIVE SATELLITES...');
-
-  // Try multiple sources
-  const sources = [
-    // CelesTrak direct (supports CORS)
-    { url: 'https://celestrak.org/SOCRATES/query.php?GROUP=active&FORMAT=tle', label: 'Active Sats' },
-    { url: 'https://celestrak.org/SOCRATES/query.php?GROUP=stations&FORMAT=tle', label: 'Stations' },
-    { url: 'https://celestrak.org/SOCRATES/query.php?GROUP=visual&FORMAT=tle', label: 'Visual' },
-  ];
-
-  // The real CelesTrak API endpoint (correct as of 2024)
-  const realSources = [
-    { url: 'https://celestrak.org/SOCRATES/query.php?CATNR=25544&FORMAT=TLE', label: 'ISS' },
-  ];
-
-  // Use the correct celestrak.org endpoint
-  const ctEndpoints = [
-    'https://celestrak.org/pub/TLE/active.txt',
-    'https://celestrak.org/pub/TLE/visual.txt',
-    'https://celestrak.org/pub/TLE/stations.txt',
-  ];
-
+  setLoaderProgress(8, 'FETCHING LIVE CELESTRAK CATALOG...');
   let allSats = [];
+  const failures = [];
 
-  // Try CelesTrak direct fetch
-  for (let i = 0; i < ctEndpoints.length; i++) {
-    const url = ctEndpoints[i];
-    setLoaderProgress(10 + i*15, `FETCHING ${url.split('/').pop().toUpperCase()}...`);
+  for (let i = 0; i < CELESTRAK_GROUPS.length; i++) {
+    const source = CELESTRAK_GROUPS[i];
+    const progress = 8 + Math.round((i / CELESTRAK_GROUPS.length) * 54);
+    setLoaderProgress(progress, `LOADING ${source.label.toUpperCase()}...`);
     try {
-      const res = await fetch(url, { mode: 'cors', cache: 'no-cache' });
-      if (res.ok) {
-        const text = await res.text();
-        if (text && text.includes('1 ') && text.length > 100) {
-          const sats = parseTLE(text);
-          allSats = allSats.concat(sats);
-          setLoaderProgress(10 + i*15 + 14, `PARSED ${sats.length} FROM ${url.split('/').pop().toUpperCase()}`);
-        }
+      const text = await fetchTLEGroup(source.group);
+      const sats = parseTLE(text).map(sat => ({ ...sat, sourceGroup: source.group }));
+      if (sats.length > 0) {
+        allSats = allSats.concat(sats);
+        setLoaderProgress(progress + 4, `PARSED ${sats.length.toLocaleString()} ${source.label.toUpperCase()}`);
+      } else if (source.required) {
+        failures.push(`${source.label}: empty response`);
       }
     } catch(e) {
-      console.warn('Failed:', url, e.message);
+      failures.push(`${source.label}: ${e.message}`);
+      console.warn('TLE source failed:', source.group, e);
     }
   }
 
-  // If direct fetch failed, try CORS proxy
-  if (allSats.length < 50) {
-    setLoaderProgress(50, 'TRYING PROXY ENDPOINT...');
-    try {
-      // Try allorigins proxy
-      const proxyUrl = 'https://api.allorigins.win/raw?url=' + encodeURIComponent('https://celestrak.org/pub/TLE/active.txt');
-      const res = await fetch(proxyUrl);
-      if (res.ok) {
-        const text = await res.text();
-        if (text.includes('1 ')) {
-          allSats = parseTLE(text);
-        }
-      }
-    } catch(e) {
-      console.warn('Proxy failed:', e.message);
-    }
-  }
-
-  // If still empty, use built-in sample TLE data (real TLEs)
-  if (allSats.length < 10) {
-    setLoaderProgress(60, 'LOADING BUILT-IN TLE DATABASE...');
-    allSats = parseTLE(SAMPLE_TLE_DATA);
+  if (allSats.length < 500) {
+    console.warn('Live catalog unavailable, using sample TLEs.', failures);
+    setLoaderProgress(62, 'LIVE CATALOG UNAVAILABLE - USING SAMPLE DATA...');
+    STATE.dataSource = 'SAMPLE FALLBACK';
+    allSats = parseTLE(SAMPLE_TLE_DATA).map(sat => ({ ...sat, sourceGroup: 'sample' }));
+  } else {
+    STATE.dataSource = `LIVE CELESTRAK (${allSats.length.toLocaleString()} RAW)`;
   }
 
   setLoaderProgress(75, `PROCESSING ${allSats.length} OBJECTS...`);
@@ -324,6 +250,65 @@ async function fetchTLEData() {
   }
 
   return unique;
+}
+
+async function fetchTLEGroup(group) {
+  const cached = readTLECache(group);
+  if (cached) return cached;
+
+  const urls = [
+    `/tle/${encodeURIComponent(group)}`,
+    CELESTRAK_GP_TLE(group),
+  ];
+  let lastError = null;
+
+  for (const url of urls) {
+    try {
+      const res = await fetch(url, { cache: 'default' });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const text = await res.text();
+      if (!looksLikeTLE(text)) {
+        throw new Error('response was not TLE data');
+      }
+      writeTLECache(group, text);
+      return text;
+    } catch (err) {
+      lastError = err;
+    }
+  }
+
+  throw lastError || new Error('unavailable');
+}
+
+function looksLikeTLE(text) {
+  return typeof text === 'string' && text.includes('\n1 ') && text.includes('\n2 ') && text.length > 100;
+}
+
+function readTLECache(group) {
+  try {
+    const raw = localStorage.getItem(`tle-cache:${group}`);
+    if (!raw) return null;
+    const cached = JSON.parse(raw);
+    if (!cached || !cached.ts || Date.now() - cached.ts > TLE_CACHE_TTL_MS) return null;
+    if (!looksLikeTLE(cached.text)) return null;
+    STATE.dataSource = 'LOCAL TLE CACHE';
+    return cached.text;
+  } catch(e) {
+    return null;
+  }
+}
+
+function writeTLECache(group, text) {
+  try {
+    localStorage.setItem(`tle-cache:${group}`, JSON.stringify({ ts: Date.now(), text }));
+  } catch(e) {
+    try {
+      Object.keys(localStorage)
+        .filter(key => key.startsWith('tle-cache:'))
+        .forEach(key => localStorage.removeItem(key));
+      localStorage.setItem(`tle-cache:${group}`, JSON.stringify({ ts: Date.now(), text }));
+    } catch(ignore) {}
+  }
 }
 
 // ─── SAMPLE TLE DATA (real, as of mid-2024) ──────────────────────────────
@@ -1431,7 +1416,7 @@ function updateClock() {
   const m = String(now.getUTCMinutes()).padStart(2,'0');
   const s = String(now.getUTCSeconds()).padStart(2,'0');
   document.getElementById('utcClock').textContent = `UTC ${h}:${m}:${s}`;
-  document.getElementById('dataAge').textContent = STATE.tleDataAge || '--';
+  document.getElementById('dataAge').textContent = STATE.tleDataAge || STATE.dataSource || '--';
 }
 
 // ─── FILTERS ──────────────────────────────────────────────────────────────
@@ -1558,8 +1543,8 @@ function animate() {
   // Update clock every second
   if (STATE.frameCount % 60 === 0) updateClock();
 
-  // Update satellite positions every second
-  if (STATE.frameCount % 60 === 0) {
+  // Update satellite positions in batches every few seconds to keep large catalogs smooth.
+  if (STATE.frameCount % POSITION_UPDATE_FRAMES === 0) {
     updateSatellitePositions();
     if (STATE.currentView === '2d') render2DMap();
   }
@@ -1612,7 +1597,7 @@ async function main() {
 
   // Initial propagation (batch in chunks to avoid blocking)
   const now = new Date();
-  const chunkSize = 200;
+  const chunkSize = 500;
   for (let i = 0; i < sats.length; i += chunkSize) {
     for (let j = i; j < Math.min(i + chunkSize, sats.length); j++) {
       sats[j]._lastPos = propagate(sats[j], now);
@@ -1632,8 +1617,8 @@ async function main() {
   updateClock();
 
   // Set data age
-  STATE.tleDataAge = 'LIVE';
-  document.getElementById('dataAge').textContent = 'LIVE';
+  STATE.tleDataAge = STATE.dataSource;
+  document.getElementById('dataAge').textContent = STATE.tleDataAge;
   document.getElementById('satCount').textContent = STATE.filtered.length + ' OBJECTS';
 
   setLoaderProgress(100, 'READY');

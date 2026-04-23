@@ -1,5 +1,5 @@
 /**
- * ORBITAL Satellite Tracker — TLE Proxy Server (optional)
+ * TheSatTrack TLE Proxy Server
  * Run this alongside your static files to serve live CelesTrak TLE data
  * without CORS issues.
  *
@@ -7,7 +7,8 @@
  *   npm install express node-fetch cors
  *   node proxy-server.js
  *
- * Then update app.js TLE_ENDPOINTS to use http://localhost:3001/tle/active
+ * The app automatically tries same-origin endpoints such as /tle/active
+ * before falling back to CelesTrak directly.
  */
 
 const express  = require('express');
@@ -22,12 +23,18 @@ const TLE_CACHE = {};
 const CACHE_TTL = 2 * 60 * 60 * 1000; // 2 hours
 
 async function fetchTLE(group) {
-  const url = `https://celestrak.org/pub/TLE/${group}.txt`;
+  const url = `https://celestrak.org/NORAD/elements/gp.php?GROUP=${encodeURIComponent(group.toUpperCase())}&FORMAT=tle`;
   return new Promise((resolve, reject) => {
-    https.get(url, { headers: { 'User-Agent': 'OrbitalTracker/1.0' } }, (res) => {
+    https.get(url, { headers: { 'User-Agent': 'TheSatTrack/1.0' } }, (res) => {
       let data = '';
       res.on('data', chunk => data += chunk);
-      res.on('end', () => resolve(data));
+      res.on('end', () => {
+        if (res.statusCode !== 200) {
+          reject(new Error(`CelesTrak returned HTTP ${res.statusCode}: ${data.slice(0, 160)}`));
+          return;
+        }
+        resolve(data);
+      });
     }).on('error', reject);
   });
 }
@@ -45,8 +52,11 @@ app.get('/tle/:group', async (req, res) => {
   }
 
   try {
-    console.log(`[FETCH] celestrak.org/pub/TLE/${group}.txt`);
+    console.log(`[FETCH] CelesTrak GP GROUP=${group.toUpperCase()}`);
     const data = await fetchTLE(group);
+    if (!data.includes('\n1 ') || !data.includes('\n2 ')) {
+      throw new Error('CelesTrak response was not TLE data');
+    }
     TLE_CACHE[group] = { data, ts: now };
     res.set('Content-Type', 'text/plain');
     res.set('X-Cache', 'MISS');
@@ -65,13 +75,13 @@ app.get('/tle/:group', async (req, res) => {
 // Health check
 app.get('/health', (req, res) => res.json({ status: 'ok', cached: Object.keys(TLE_CACHE) }));
 
-// Serve static files (optional — serve the tracker app)
+// Serve static files.
 app.use(express.static(__dirname));
 
 const PORT = process.env.PORT || 3001;
 app.listen(PORT, () => {
-  console.log(`ORBITAL TLE Proxy running on http://localhost:${PORT}`);
+  console.log(`TheSatTrack running on http://localhost:${PORT}`);
   console.log(`TLE endpoints: http://localhost:${PORT}/tle/active`);
-  console.log(`                http://localhost:${PORT}/tle/visual`);
-  console.log(`                http://localhost:${PORT}/tle/stations`);
+  console.log(`               http://localhost:${PORT}/tle/cosmos-1408-debris`);
+  console.log(`               http://localhost:${PORT}/tle/fengyun-1c-debris`);
 });

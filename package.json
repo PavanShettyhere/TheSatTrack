@@ -5,7 +5,7 @@
   "main": "proxy-server.js",
   "scripts": {
     "start": "node proxy-server.js",
-    "dev": "npx serve . -p 8080",
+    "dev": "node proxy-server.js",
     "proxy": "node proxy-server.js"
   },
   "dependencies": {

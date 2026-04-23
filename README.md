@@ -47,16 +47,12 @@ Drop all files onto any static host:
 
 ### Option 2: Local Development
 ```bash
-# Python
-python3 -m http.server 8080
-
-# Node.js
-npx serve .
-
-# PHP
-php -S localhost:8080
+npm install
+npm start
 ```
-Then open: http://localhost:8080
+Then open: http://localhost:3001
+
+The Node server serves the static app and exposes cached TLE proxy routes like `/tle/active`. This is the recommended way to run the tracker because CelesTrak asks clients not to repeatedly download the same GP data more often than every two hours.
 
 ### Option 3: NGINX
 ```nginx
@@ -102,27 +98,11 @@ docker run -p 8080:80 orbital-tracker
 ## TLE Data Sources
 
 The app tries the following in order:
-1. **CelesTrak direct** — `celestrak.org/pub/TLE/active.txt` (live, updates every few hours)
-2. **CORS proxy fallback** — allorigins.win proxy if direct fetch is blocked
-3. **Built-in sample TLE database** — 50+ real satellites hardcoded as fallback
+1. **Same-origin cached proxy** - `/tle/active`, `/tle/analyst`, and major debris groups
+2. **CelesTrak GP direct** - `celestrak.org/NORAD/elements/gp.php?GROUP=ACTIVE&FORMAT=tle`
+3. **Built-in sample TLE database** - 50+ real satellites hardcoded as an offline fallback
 
-For production, you can set up your own TLE proxy server to avoid CORS issues:
-```js
-// Simple Node.js proxy (proxy-server.js)
-const express = require('express');
-const fetch = require('node-fetch');
-const app = express();
-
-app.get('/tle/:group', async (req, res) => {
-  const url = `https://celestrak.org/pub/TLE/${req.params.group}.txt`;
-  const data = await fetch(url).then(r => r.text());
-  res.set('Access-Control-Allow-Origin', '*');
-  res.set('Content-Type', 'text/plain');
-  res.send(data);
-});
-
-app.listen(3001);
-```
+The live catalog pulls `ACTIVE`, `STARLINK`, `ONEWEB`, `ANALYST`, major debris groups, GNSS groups, Earth-observation groups, science missions, amateur satellites, `STATIONS`, and `VISUAL`, then deduplicates by NORAD ID before rendering.
 
 ---
 
